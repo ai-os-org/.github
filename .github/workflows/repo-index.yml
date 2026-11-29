@@ -1,0 +1,51 @@
+name: repo-index
+on:
+  schedule: [{ cron: "17 3 * * *" }]
+  workflow_dispatch:
+concurrency: { group: repo-index, cancel-in-progress: false }
+permissions: { contents: read }
+defaults: { run: { shell: bash } }
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    environment: factory                       # FACTORY_APP_KEY; deployment branches: main only
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: read
+        uses: actions/create-github-app-token@v3
+        with: { client-id: "${{ vars.FACTORY_APP_CLIENT_ID }}", private-key: "${{ secrets.FACTORY_APP_KEY }}",
+                owner: ai-os-org, permission-contents: read }
+      - id: write
+        uses: actions/create-github-app-token@v3
+        with: { client-id: "${{ vars.FACTORY_APP_CLIENT_ID }}", private-key: "${{ secrets.FACTORY_APP_KEY }}",
+                owner: ai-os-org, repositories: "${{ github.event.repository.name }}", permission-contents: write }
+      - id: collect
+        env: { GH_TOKEN: "${{ steps.read.outputs.token }}", SELF: "${{ github.event.repository.name }}" }
+        run: |
+          raw() { gh api -H "Accept: application/vnd.github.raw" "repos/ai-os-org/$1/contents/$2"; }
+          fm()  { yq --front-matter=extract ".$2 // \"\"" "$1"; }
+          catalog=$(raw specs repos.yaml | yq '.repos[].name'); bad=0; mkdir -p parts; : > missing.txt
+          for r in $(gh api /installation/repositories --paginate -q '.repositories[] | select(.archived | not) | .name' | sort); do
+            [ "$r" = "$SELF" ] && continue                       # this repo's REPOSITORY.md is the merged index itself
+            if raw "$r" REPOSITORY.md > "parts/$r.md" 2>/dev/null; then
+              [ "$(fm "parts/$r.md" name)" = "$r" ] || { echo "::error::$r: REPOSITORY.md name must be '$r'"; bad=1; }
+              for k in kind owner summary; do [ -n "$(fm "parts/$r.md" $k)" ] || { echo "::error::$r: REPOSITORY.md has no $k"; bad=1; }; done
+            else
+              rm -f "parts/$r.md"; echo "$r" >> missing.txt
+              if grep -qx "$r" <<<"$catalog"; then echo "::error::$r is in specs/repos.yaml but has no REPOSITORY.md"; bad=1; fi
+            fi
+          done
+          for r in $catalog; do [ -f "parts/$r.md" ] || grep -qx "$r" missing.txt || { echo "::error::$r is in specs/repos.yaml but the App can't see it"; bad=1; }; done
+          ./scripts/build-index.sh parts missing.txt > REPOSITORY.md
+          echo "bad=$bad" >> "$GITHUB_OUTPUT"
+      - name: Commit the index
+        env: { GH_TOKEN: "${{ steps.write.outputs.token }}" }
+        run: |
+          git diff --quiet -- REPOSITORY.md && { echo "index unchanged"; exit 0; }
+          git -c user.name="ai-os-factory[bot]" -c user.email="ai-os-factory[bot]@users.noreply.github.com" \
+            commit -q -m "chore: refresh repo index" -- REPOSITORY.md
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" push -q origin HEAD:main || { echo "::error::push to main was rejected"; exit 1; }
+      - if: steps.collect.outputs.bad == '1'
+        run: echo "::error::some repos have missing or invalid REPOSITORY.md (see above)" && exit 1
